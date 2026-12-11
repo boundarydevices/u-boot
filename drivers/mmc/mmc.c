@@ -400,13 +400,40 @@ int mmc_send_tuning(struct mmc *mmc, u32 opcode, int *cmd_error)
 }
 #endif
 
+/*
+ * With MMC_QUIRK_CMD23_SINGLE_READ, read a single block as CMD23
+ * (SET_BLOCK_COUNT, 1) + CMD18 (READ_MULTIPLE_BLOCK) instead of CMD17. The
+ * card ends the counted transfer itself, so no CMD12 follows. Reads of two or
+ * more blocks are unchanged, as are SPI hosts.
+ */
+static bool mmc_use_cmd23_single_read(struct mmc *mmc, lbaint_t blkcnt)
+{
+	return IS_ENABLED(CONFIG_MMC_QUIRKS) &&
+	       (mmc->quirks & MMC_QUIRK_CMD23_SINGLE_READ) &&
+	       !mmc_host_is_spi(mmc) && blkcnt == 1;
+}
+
 static int mmc_read_blocks(struct mmc *mmc, void *dst, lbaint_t start,
 			   lbaint_t blkcnt)
 {
 	struct mmc_cmd cmd;
 	struct mmc_data data;
+	bool predefined = mmc_use_cmd23_single_read(mmc, blkcnt);
 
-	if (blkcnt > 1)
+	if (predefined) {
+		cmd.cmdidx = MMC_CMD_SET_BLOCK_COUNT;
+		cmd.cmdarg = blkcnt;
+		cmd.resp_type = MMC_RSP_R1;
+		if (mmc_send_cmd(mmc, &cmd, NULL) ||
+		    (cmd.response[0] & MMC_STATUS_MASK)) {
+#if !defined(CONFIG_SPL_BUILD) || defined(CONFIG_SPL_LIBCOMMON_SUPPORT)
+			pr_err("mmc fail to send set block count cmd\n");
+#endif
+			return 0;
+		}
+	}
+
+	if (blkcnt > 1 || predefined)
 		cmd.cmdidx = MMC_CMD_READ_MULTIPLE_BLOCK;
 	else
 		cmd.cmdidx = MMC_CMD_READ_SINGLE_BLOCK;
@@ -2474,6 +2501,33 @@ error:
 	return err;
 }
 
+#define MMC_MANFID_KINGSTON	0x70
+
+/* Set quirks for specific parts, identified by their CID */
+static void mmc_set_card_quirks(struct mmc *mmc)
+{
+	const char pnm[] = {
+		mmc->cid[0], mmc->cid[1] >> 24, mmc->cid[1] >> 16,
+		mmc->cid[1] >> 8, mmc->cid[1], mmc->cid[2] >> 24,
+	};
+
+	if (!IS_ENABLED(CONFIG_MMC_QUIRKS) || IS_SD(mmc))
+		return;
+
+	/*
+	 * Kingston EMMC04G-MT32-01G10 (seen with firmware 0x01) returns a
+	 * CRC-valid all-zero block, with a clean R1, for a CMD17 issued within
+	 * ~50 ms of the CMD12 that ended an open-ended CMD18.
+	 */
+	if (mmc->cid[0] >> 24 == MMC_MANFID_KINGSTON &&
+	    !memcmp(pnm, "MT3204", sizeof(pnm)))
+		mmc->quirks |= MMC_QUIRK_CMD23_SINGLE_READ;
+
+	debug("%s: eMMC MID 0x%02x PNM \"%.6s\": CMD23 single-read quirk %s\n",
+	      mmc->cfg->name, mmc->cid[0] >> 24, pnm,
+	      mmc->quirks & MMC_QUIRK_CMD23_SINGLE_READ ? "on" : "off");
+}
+
 static int mmc_startup(struct mmc *mmc)
 {
 	int err, i;
@@ -2504,6 +2558,7 @@ static int mmc_startup(struct mmc *mmc)
 		return err;
 
 	memcpy(mmc->cid, cmd.response, 16);
+	mmc_set_card_quirks(mmc);
 
 	/*
 	 * For MMC cards, set the Relative Address.
