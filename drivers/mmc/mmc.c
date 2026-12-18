@@ -405,16 +405,27 @@ static int mmc_read_blocks(struct mmc *mmc, void *dst, lbaint_t start,
 {
 	struct mmc_cmd cmd;
 	struct mmc_data data;
+	bool predefined = (mmc->host_caps & MMC_CAP_CMD23) &&
+			  !mmc_host_is_spi(mmc);
 
-	if (blkcnt > 1 && (mmc->host_caps & MMC_CAP_CMD23)) {
+	/*
+	 * With CMD23, a single block is also read as CMD23 + CMD18: Kingston
+	 * MT3204 eMMC can return an all-zero block, with no error, for CMD17.
+	 */
+	if (predefined) {
 		cmd.cmdidx = MMC_CMD_SET_BLOCK_COUNT;
 		cmd.cmdarg = blkcnt & 0x0000ffff;
 		cmd.resp_type = MMC_RSP_R1;
-		if (mmc_send_cmd(mmc, &cmd, NULL))
+		if (mmc_send_cmd(mmc, &cmd, NULL) ||
+		    (cmd.response[0] & MMC_STATUS_MASK)) {
+#if !defined(CONFIG_SPL_BUILD) || defined(CONFIG_SPL_LIBCOMMON_SUPPORT)
+			pr_err("mmc fail to send set block count cmd\n");
+#endif
 			return 0;
+		}
 	}
 
-	if (blkcnt > 1)
+	if (blkcnt > 1 || predefined)
 		cmd.cmdidx = MMC_CMD_READ_MULTIPLE_BLOCK;
 	else
 		cmd.cmdidx = MMC_CMD_READ_SINGLE_BLOCK;
@@ -434,7 +445,7 @@ static int mmc_read_blocks(struct mmc *mmc, void *dst, lbaint_t start,
 	if (mmc_send_cmd(mmc, &cmd, &data))
 		return 0;
 
-	if (blkcnt > 1 && !(mmc->host_caps & MMC_CAP_CMD23)) {
+	if (blkcnt > 1 && !predefined) {
 		cmd.cmdidx = MMC_CMD_STOP_TRANSMISSION;
 		cmd.cmdarg = 0;
 		/*
