@@ -1236,6 +1236,8 @@ static int fsl_esdhc_init(struct fsl_esdhc_priv *priv,
 	if (caps & HOSTCAPBLT_HSS)
 		cfg->host_caps |= MMC_MODE_HS_52MHz | MMC_MODE_HS;
 
+	cfg->host_caps |= MMC_CAP_CMD23;
+
 	cfg->host_caps |= priv->caps;
 
 	cfg->f_min = 400000;
